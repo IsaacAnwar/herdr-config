@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+import glob
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = Path(os.path.realpath(__file__)).parent
+APP = HERE.parent.parent
+REGISTRY = APP / 'data' / 'browser' / 'tabs'
+SOCKETS = Path.home() / '.local' / 'share' / 'herdr-browser' / 'ab'
+STALE = 15
+BLOCKED = {'connect', 'disconnect', 'close'}
+BLOCKED_FLAGS = {'--cdp', '--session', '--auto-connect', '--headed'}
+
+USAGE = """herdr-browser - a browser in a Herdr pane
+
+Usage:
+  herdr-browser open [url] [--split right|down]   open a browser pane (default: split right)
+  herdr-browser open [url] --tab                  open it in a new Herdr tab
+  herdr-browser ls [--json]                       list open browser panes
+  herdr-browser action [--browser <id>] -- <agent-browser command>
+  herdr-browser action done                       accepted for terminal-browser compatibility
+
+The url can be a normal url, a localhost port, or a path to an html file.
+
+Examples:
+  herdr-browser open localhost:3000
+  herdr-browser open ./report.html --split down
+  herdr-browser action -- snapshot
+  herdr-browser action -- click @e3
+  herdr-browser action --browser 0r9855e1mx0pqqei -- eval "document.title"
+"""
+
+
+def fail(message, code=1):
+    print(f'herdr-browser: {message}', file=sys.stderr)
+    sys.exit(code)
+
+
+def herdr(*args):
+    result = subprocess.run(['herdr-app', *args], capture_output=True, text=True)
+    try:
+        data = json.loads(result.stdout or '{}')
+    except ValueError:
+        data = {'error': (result.stdout or result.stderr).strip()}
+    if result.returncode or (isinstance(data, dict) and data.get('error')):
+        fail(data.get('error') if isinstance(data, dict) else result.stderr.strip())
+    return data
+
+
+def caller():
+    terminal = os.environ.get('HC_TERMINAL_ID')
+    if not terminal:
+        return None
+    for space in herdr('ls').get('spaces', []):
+        for tab in space.get('tabs', []):
+            for entry in tab.get('terminals', []):
+                if entry.get('terminal') == terminal:
+                    return {'terminal': terminal, 'pane': entry.get('pane'), 'tab': tab.get('id'), 'space': space.get('id')}
+    return None
+
+
+def resolve_url(text):
+    if not text:
+        return 'about:blank'
+    path = Path(os.path.expanduser(text))
+    if not text.startswith(('http:', 'https:', 'file:', 'about:', 'data:', 'chrome:')) and (path.exists() or text.startswith(('.', '/', '~'))):
+        return path.resolve().as_uri()
+    return text
+
+
+def forget(path, record):
+    port, target = record.get('port'), record.get('target')
+    if port and target:
+        try:
+            urllib.request.urlopen(f'http://127.0.0.1:{port}/json/close/{target}', timeout=2).read()
+        except OSError:
+            pass
+    frames = REGISTRY.parent / record.get('id', '')
+    if record.get('id') and frames.is_dir():
+        shutil.rmtree(frames, ignore_errors=True)
+    path.unlink(missing_ok=True)
+
+
+def records():
+    found = []
+    now = time.time() * 1000
+    for path in sorted(REGISTRY.glob('*.json')):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if now - record.get('updated', 0) <= STALE * 1000:
+            found.append(record)
+        else:
+            forget(path, record)
+    return found
+
+
+def command_open(args):
+    url, direction, new_tab = None, 'right', False
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg == '--split':
+            if not rest:
+                fail('--split needs a direction: right or down')
+            direction = rest.pop(0)
+        elif arg.startswith('--split='):
+            direction = arg.split('=', 1)[1]
+        elif arg == '--tab':
+            new_tab = True
+        elif arg in ('-h', '--help'):
+            print(USAGE)
+            return
+        elif url is None:
+            url = arg
+        else:
+            fail(f'unexpected argument {arg}')
+    if direction not in ('right', 'down'):
+        fail('Herdr splits panes right or down')
+    here = caller()
+    props = {'url': resolve_url(url)}
+    if here:
+        props['tab'] = here['tab']
+    if new_tab:
+        result = herdr('do', 'tab.new', '--mod', 'browser', '--props', json.dumps(props), '--name', 'Browser')
+    else:
+        split = ['do', 'pane.split', '--direction', direction, '--mod', 'browser', '--props', json.dumps(props)]
+        if here and here.get('pane'):
+            split += ['--pane', here['pane']]
+        result = herdr(*split)
+    print(json.dumps(result) if not sys.stdout.isatty() else f"opened {props['url']}")
+
+
+def command_ls(args):
+    found = records()
+    if '--json' in args:
+        print(json.dumps(found, indent=2))
+        return
+    if not found:
+        print('no Herdr browsers open - start one with: herdr-browser open <url>')
+        return
+    here = caller()
+    for record in found:
+        marker = '*' if here and record.get('tab') == here['tab'] else ' '
+        print(f"{marker} {record['id']}  {record.get('title') or '(untitled)'}\n    {record.get('url')}")
+
+
+def agent_binary():
+    candidates = [os.environ.get('HERDR_BROWSER_AGENT'), shutil.which('agent-browser'),
+                  *sorted(glob.glob('/opt/homebrew/Caskroom/terminal-browser/*/terminal-browser/agent-browser/bin/agent-browser'), reverse=True)]
+    for candidate in candidates:
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    fail('agent-browser was not found. Install it, or set HERDR_BROWSER_AGENT to its path.')
+
+
+def select(browser_id):
+    found = records()
+    if not found:
+        fail('no Herdr browsers open - start one with: herdr-browser open <url>')
+    if browser_id:
+        match = [r for r in found if r['id'] == browser_id or r['id'].startswith(browser_id)]
+        if len(match) != 1:
+            fail(f'no single browser matches {browser_id}; run herdr-browser ls')
+        return match[0]
+    here = caller()
+    local = [r for r in found if here and r.get('tab') == here['tab']]
+    if len(local) == 1:
+        return local[0]
+    if len(found) == 1:
+        return found[0]
+    listing = '\n  '.join(f"{r['id']}  {r.get('title') or r.get('url')}" for r in found)
+    fail(f'several browsers are open - pass --browser <id>\n\nrunning:\n  {listing}')
+
+
+def run_agent(binary, session, port, args, capture=False):
+    env = {**os.environ, 'AGENT_BROWSER_SOCKET_DIR': str(SOCKETS)}
+    SOCKETS.mkdir(parents=True, exist_ok=True)
+    command = [binary, '--session', session, '--cdp', str(port), *args]
+    if capture:
+        return subprocess.run(command, capture_output=True, text=True, env=env)
+    return subprocess.run(command, env=env).returncode
+
+
+def command_action(args):
+    browser_id = None
+    rest = list(args)
+    if rest[:1] == ['done']:
+        return
+    while rest and rest[0] != '--':
+        arg = rest.pop(0)
+        if arg == '--browser' and rest:
+            browser_id = rest.pop(0)
+        elif arg.startswith('--browser='):
+            browser_id = arg.split('=', 1)[1]
+        elif arg in ('-h', '--help'):
+            print(USAGE)
+            return
+        else:
+            fail(f'unexpected argument {arg}; put the agent-browser command after --')
+    if rest[:1] == ['--']:
+        rest.pop(0)
+    if not rest:
+        fail('give an agent-browser command after --, e.g. herdr-browser action -- snapshot')
+    if rest[0] in BLOCKED:
+        fail(f'{rest[0]} is managed by herdr-browser; close the pane in Herdr instead')
+    for flag in BLOCKED_FLAGS:
+        if any(arg == flag or arg.startswith(flag + '=') for arg in rest):
+            fail(f'{flag} is chosen by herdr-browser from the browser you target')
+    record = select(browser_id)
+    binary = agent_binary()
+    session = f"hb{record['id'][:6]}"
+    listing = run_agent(binary, session, record['port'], ['tab', 'list', '--json'], capture=True)
+    try:
+        tabs = json.loads(listing.stdout)['data']['tabs']
+    except (ValueError, KeyError, TypeError):
+        fail(f'agent-browser could not list tabs: {(listing.stderr or listing.stdout).strip()}')
+    match = [tab for tab in tabs if tab.get('targetId') == record['target']]
+    if not match:
+        fail(f"agent-browser cannot see the tab for browser {record['id']}")
+    if not match[0].get('active'):
+        switched = run_agent(binary, session, record['port'], ['tab', match[0]['tabId']], capture=True)
+        if switched.returncode:
+            fail(f'could not select the tab: {(switched.stderr or switched.stdout).strip()}')
+    sys.exit(run_agent(binary, session, record['port'], rest))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help', 'help'):
+        print(USAGE)
+        return
+    command, rest = args[0], args[1:]
+    if command == 'open':
+        command_open(rest)
+    elif command == 'ls':
+        command_ls(rest)
+    elif command == 'action':
+        command_action(rest)
+    elif '.' in command or command.startswith(('http', 'localhost', '/', '~')) or command.isdigit():
+        command_open(args)
+    else:
+        fail(f'unknown command {command}; see herdr-browser --help')
+
+
+if __name__ == '__main__':
+    main()
