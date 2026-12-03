@@ -1,11 +1,25 @@
 // Workspace spaces: customizable monochrome icons, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder.
+// switch, right-click for its menu, drag to reorder. Drop a tab from the tab bar on a
+// space to move the tab there.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, closeOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props } from "herdr";
+import { spaces, machines, panes, run, openOverlay, closeOverlay, exec, hc, notify, theme, shared, setShared, watchFolder, window, layout, props } from "herdr";
+
+// The tab the tab bar has pressed: { tab, space, at }. A press older than this
+// was let go somewhere else, so it isn't a drag any more.
+const DRAG_KEY = "tab.drag";
+const DRAG_MAX_MS = 15000;
+function draggedTab() {
+  const drag = shared(DRAG_KEY);
+  return drag && Date.now() - drag.at < DRAG_MAX_MS ? drag : null;
+}
+
+// Ids in labels are the machine's own: a remote id loses its "machine/" prefix.
+const localId = (id) => id.slice(id.indexOf("/") + 1);
+const newTabId = () => "tb" + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -273,6 +287,70 @@ export default class Spaces extends View {
     openOverlay({ mod: "my-space-menu", kind: "popup", width: 220, height: 280, props: { tab: "space", target: { id: w.id } } });
   }
 
+  // A mouse-up on space `w`: a tab dropped there if the tab bar has one pressed
+  // and the press didn't start in this sidebar.
+  dropped(w, cx) {
+    const drag = draggedTab();
+    if (!drag || this.pressed !== null) return false;
+    setShared(DRAG_KEY, null);
+    if (drag.space !== w.id) this.moveTab(drag, w, cx);
+    return true;
+  }
+
+  // Herdr has no command to move a tab to another space. A terminal shows in the
+  // space and tab its herdr.space / herdr.tab labels name, so: take each terminal's
+  // pane away (terminal.park; it keeps running), label it for a new tab in `w`, and
+  // keep it again. Herdr then gives it a pane there. The split layout isn't kept.
+  moveTab(drag, w, cx) {
+    const from = spaces().find((s) => s.id === drag.space);
+    const tab = from?.tabs.find((c) => c.id === drag.tab);
+    if (!tab) return;
+    if ((from.machine ?? null) !== (w.machine ?? null)) {
+      notify({ title: "Can't move this tab", body: "Tabs move only between spaces on the same machine.", level: "warning" });
+      return;
+    }
+    const terms = panes().filter((p) => p.tab === tab.id && p.terminal).map((p) => p.terminal);
+    if (!terms.length) {
+      notify({ title: "Can't move this tab", body: "It has no terminal in it.", level: "warning" });
+      return;
+    }
+    const id = newTabId();
+    const shownId = w.machine ? `${w.machine}/${id}` : id;
+    const moved = new Set();
+    cx.spawn(async (cx) => {
+      try {
+        for (const t of terms) run("terminal.park", { terminal: t });
+        // Park answers at once and applies when the core replies, taking the labels
+        // off. Labelling before that would be undone.
+        for (const t of terms) await this.waitParked(t, cx);
+        for (const t of terms) {
+          const r = await hc(["label", t, `herdr.space=${localId(w.id)}`, `herdr.tab=${id}`]);
+          if (r.code !== 0) throw new Error(r.stderr || r.stdout || `hc label ${t} failed`);
+          await hc(["keep", t]);
+          moved.add(t);
+        }
+        for (let i = 0; i < 50 && !spaces().some((s) => s.tabs.some((c) => c.id === shownId)); i++) await cx.sleep(200);
+        if (tab.named) run("tab.rename", { id: shownId, name: tab.name });
+        notify({ title: `Moved to ${w.name}`, body: tab.named ? tab.name : undefined, level: "success", timeout: 3000 });
+      } catch (e) {
+        // A parked terminal that didn't get its new labels has no pane: give it one here.
+        for (const t of terms) if (!moved.has(t)) run("terminal.keep", { terminal: t });
+        notify({ title: "Couldn't move the tab", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  async waitParked(t, cx) {
+    for (let i = 0; i < 50; i++) {
+      const r = await hc(["get", t, "--json"]);
+      if (r.code !== 0) throw new Error(r.stderr || `hc get ${t} failed`);
+      if (!JSON.parse(r.stdout).labels?.["herdr.tab"]) return;
+      await cx.sleep(100);
+    }
+    throw new Error(`${t} wasn't parked after 5 seconds.`);
+  }
+
   orderingDue(now) {
     return this.ordering && now - this.ordering.at >= 1000
       && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
@@ -401,6 +479,8 @@ export default class Spaces extends View {
   row({ w, i, g, tree }, t) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
+    const drag = draggedTab();
+    const target = drag && drag.space !== w.id;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -409,8 +489,11 @@ export default class Spaces extends View {
       .flex_none()
       .justify_center()
       .rounded(8)
+      .border_1()
+      .border_color("#00000000")
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(target, (el) => el.hover((s) => s.bg(t.selected).border_color(t.accent)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -430,6 +513,7 @@ export default class Spaces extends View {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
+        if (this.dropped(w, cx)) return;
         const from = this.pressed;
         const over = this.over;
         this.pressed = null;
@@ -463,8 +547,10 @@ export default class Spaces extends View {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(draggedTab() && draggedTab().space !== w.id, (el) => el.hover((s) => s.bg(t.selected)))
       .tooltip(`${i + 1} · ${w.name}`)
       .on_mouse_down("right", () => this.menu(w))
+      .on_mouse_up("left", (_e, cx) => this.dropped(w, cx))
       .on_click(() => run("space.select", { id: w.id }))
       .child(svg(spaceIcon(w)).size(17).flex_none().text_color(w.active ? t.foreground : t.muted))
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
@@ -542,6 +628,8 @@ export default class Spaces extends View {
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always")
+        // A press here isn't a tab drag: drop any the tab bar left behind.
+        .on_mouse_down("left", () => { if (shared(DRAG_KEY)) setShared(DRAG_KEY, null); })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
         .children(this.grouped(t, collapsed)));
   }
