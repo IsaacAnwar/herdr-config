@@ -101,7 +101,7 @@ class SideChatTests(unittest.TestCase):
                         {'method': 'turn/completed', 'params': {'threadId': 'child', 'turn': {'status': 'completed'}}}])
             def next(self, *args): return self.events.pop(0)
             def close(self): pass
-        with patch.object(b, 'JsonProcess', Client):
+        with patch.object(b, 'JsonProcess', Client), patch.object(b, 'codex_args', return_value=['codex']):
             engine = b.Codex({'session': 'parent', 'cwd': '/tmp', 'model': 'source-model'})
             answers = []
             engine.ask('question', answers.append, threading.Event())
@@ -111,9 +111,12 @@ class SideChatTests(unittest.TestCase):
             self.assertEqual(fork['params']['threadId'], 'parent')
             self.assertIn('Write all equations in LaTeX.', fork['params']['developerInstructions'])
             self.assertEqual(turn['params']['threadId'], 'child')
+            for request in (fork, turn):
+                self.assertEqual(request['params']['permissions'], 'side_chat')
+                self.assertEqual(request['params']['approvalPolicy'], 'never')
             self.assertEqual(answers[-1], 'answer')
 
-    def test_claude_keeps_a_stream_for_followups_and_has_no_tools(self):
+    def test_claude_keeps_a_stream_for_followups_and_has_read_only_tools(self):
         class Client:
             def __init__(self, args, *rest): self.args = args; self.events = []; self.prompts = []
             def send(self, event):
@@ -132,8 +135,56 @@ class SideChatTests(unittest.TestCase):
             self.assertIn('--no-session-persistence', engine.client.args)
             prompt = engine.client.args[engine.client.args.index('--append-system-prompt') + 1]
             self.assertIn('Write all equations in LaTeX.', prompt)
-            index = engine.client.args.index('--tools')
-            self.assertEqual(engine.client.args[index + 1], '')
+            for flag in ('--tools', '--allowedTools'):
+                self.assertEqual(engine.client.args[engine.client.args.index(flag) + 1], 'Read,Grep,Glob,WebSearch,WebFetch')
+            settings = json.loads(engine.client.args[engine.client.args.index('--settings') + 1])
+            self.assertTrue(settings['disableAllHooks'])
+            self.assertIn('Read(//**/.env)', settings['permissions']['deny'])
+            self.assertIn('Read(~/.ssh/**)', settings['permissions']['deny'])
+
+    def test_claude_keeps_text_from_before_a_tool_call(self):
+        class Client:
+            def __init__(self, *args): self.events = []
+            def send(self, event):
+                said = lambda *blocks: {'type': 'assistant', 'session_id': 'child', 'message': {'content': list(blocks)}}
+                self.events.extend([
+                    said({'type': 'text', 'text': 'Checking.'}),
+                    said({'type': 'tool_use', 'name': 'Read', 'input': {'file_path': '/work/main.js'}}),
+                    said({'type': 'text', 'text': 'Done.'}),
+                    {'type': 'result', 'session_id': 'child', 'result': 'Done.'}])
+            def next(self): return self.events.pop(0)
+            def close(self): pass
+        with patch.object(b, 'JsonProcess', Client):
+            engine = b.Claude({'session': 'parent', 'cwd': '/tmp'})
+            answers, notes = [], []
+            engine.ask('question', answers.append, threading.Event(), notes.append)
+            self.assertEqual(answers[-1], 'Checking.\n\nDone.')
+            self.assertEqual(notes, ['Reading main.js'])
+
+    def test_codex_turns_off_every_tool_server(self):
+        def listing(args, **kwargs):
+            servers = [{'name': name, 'enabled': f'mcp_servers.{name}.enabled=false' not in args} for name in ('one', 'two')]
+            return subprocess.CompletedProcess(args, 0, json.dumps(servers), '')
+        with patch.object(b, 'command', listing):
+            args = b.codex_args('/tmp')
+        self.assertIn('mcp_servers.one.enabled=false', args)
+        self.assertIn('mcp_servers.two.enabled=false', args)
+        profile = next(arg for arg in args if arg.startswith('permissions.side_chat='))
+        self.assertIn('extends=":read-only"', profile)
+        self.assertIn('"/**/.env"="deny"', profile)
+
+    def test_codex_refuses_to_start_with_a_tool_server_left_on(self):
+        stuck = subprocess.CompletedProcess([], 0, json.dumps([{'name': 'stuck', 'enabled': True}]), '')
+        with patch.object(b, 'command', return_value=stuck):
+            with self.assertRaisesRegex(ValueError, 'stuck'):
+                b.codex_args('/tmp')
+
+    def test_tool_labels_are_short_and_plain(self):
+        self.assertEqual(b.tool_label('WebSearch', {'query': 'herdr'}), 'Searching the web for herdr')
+        self.assertEqual(len(b.tool_label('grep', {'pattern': 'x' * 500})), 80)
+        self.assertEqual(b.codex_label({'type': 'commandExecution', 'commandActions': [{'type': 'read', 'path': '/a/b.py'}]}), 'Reading b.py')
+        self.assertEqual(b.codex_label({'type': 'webSearch', 'query': ''}), 'Searching the web')
+        self.assertEqual(b.codex_label({'type': 'agentMessage'}), '')
 
     def test_parent_session_reuse_is_rejected(self):
         class Client:
@@ -189,7 +240,7 @@ class SideChatTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no response text.*end_turn'):
                 engine.ask('question', lambda text: None, threading.Event())
 
-    def test_pi_forks_into_a_temporary_folder_without_tools(self):
+    def test_pi_forks_into_a_temporary_folder_with_read_only_tools(self):
         class Client:
             def __init__(self, args, *rest): self.args = args; self.events = []; self.sent = []; self.closed = False
             def send(self, event):
@@ -216,7 +267,8 @@ class SideChatTests(unittest.TestCase):
             args = engine.client.args
             self.assertEqual(args[args.index('--fork') + 1], '/sessions/parent.jsonl')
             self.assertEqual(args[args.index('--session-dir') + 1], folder)
-            self.assertIn('--no-tools', args)
+            self.assertEqual(args[args.index('--tools') + 1], 'read,grep,find,ls,web_search')
+            self.assertEqual(args[args.index('--extension') + 1], str(b.PI_TOOLS))
             self.assertIn('--no-extensions', args)
             self.assertIn('Write all equations in LaTeX.', args[args.index('--append-system-prompt') + 1])
             engine.close()
