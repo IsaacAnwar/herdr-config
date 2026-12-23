@@ -393,7 +393,10 @@ export default class SideChat extends View {
         ? div().px(11).py(9).rounded(8).bg(t.raised).child(text)
         : div().rounded(6).bg(`${t.background.slice(0, 7)}db`).child(text));
     }
-    if (busy) body.child(svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.dim).spin(900));
+    if (busy) body.child(h_flex().gap(8).items_center()
+      .child(svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.dim).spin(900))
+      .when(Boolean(chat?.activity), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5)
+        .text_color(t.dim).child(chat.activity))));
     if (error) body.child(v_flex().py(8).gap(8)
       .child(div().text_size(12).text_color(t.blocked).child(error))
       .child(div().id("side-retry").text_size(11).text_color(t.accent).cursor_pointer()

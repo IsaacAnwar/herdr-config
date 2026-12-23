@@ -24,7 +24,17 @@ Conversation text stays in the panel and helper process memory. A private Unix s
 
 Math renders locally using the existing TFormula installation under `~/.local/share/herdr-tformula`. Herdr loads the temporary equation SVGs from its data folder. Resetting the side chat or closing Herdr clears them. Equations inside lists, tables or emphasis stay as text to preserve Markdown formatting. If the renderer is unavailable, equations stay in the message text.
 
-Side chats answer from inherited context. Claude's tools and hooks are disabled. Pi runs with no tools, extensions, skills, prompt templates, MCP servers or context files. Codex runs with a read-only sandbox, shell execution, plugins, hooks, and multi-agent features disabled, plus instructions to answer without taking actions.
+Side chats answer from inherited context and can look things up with read-only tools. A short line beside the spinner shows what is running, such as "Reading main.js". They cannot edit files, and hooks are disabled.
+
+| Agent | Tools | What keeps it read-only |
+| --- | --- | --- |
+| Claude Code | Read, Grep, Glob, WebSearch, WebFetch | No other tools are loaded, and MCP servers are off |
+| Codex | Shell commands and web search | An operating system sandbox blocks writes and network access. Plugins, multi-agent features and every configured MCP server are off, and the side chat will not start if a server stays on |
+| Pi | read, grep, find, ls, web_search | No other tools are loaded, and other extensions are off |
+
+Files that usually hold secrets are blocked for all three: `.env` files, private keys, cloud and SSH folders, and CLI logins. The list is `SECRET_NAMES` and `SECRET_HOME` in `backend.py`. A secret stored in any other file can still be read, and a side chat can send text out through a web search, so treat the block as a safety net.
+
+Codex support needs a version with permission profiles (tested with 0.170). Pi has no web search of its own, so `pi-extension/side-tools.ts` asks the session's model provider to run one. This works with Anthropic, OpenAI and Google models and uses the same login. The extension loads only in the side chat.
 
 This version supports local Claude Code, Codex and Pi terminals. The helper requires `python3` on macOS and Linux or `python` on Windows. It does not yet attach to agents running on remote machines.
 
